@@ -3,6 +3,7 @@ package jsonrpc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/komari-monitor/komari/database/auditlog"
@@ -43,6 +44,8 @@ func adminGetAgentStartupConfig(ctx context.Context, req *rpc.JsonRpcRequest) (a
 	result, err := agent_runtime.GetStartupConfig(ctx, params.UUID)
 	switch {
 	case err == nil:
+		actor, ip := auditActor(ctx)
+		auditlog.Log(ip, actor, "Read agent startup config: client="+auditlog.FormatClientUUID(params.UUID), "warn")
 		return result, nil
 	case errors.Is(err, agent_runtime.ErrStartupConfigOffline):
 		return nil, rpc.MakeError(rpc.Unavailable, err.Error(), nil)
@@ -81,6 +84,9 @@ func adminSwitchAgentVersion(ctx context.Context, req *rpc.JsonRpcRequest) (any,
 		}
 	}
 	actor, ip := auditActor(ctx)
-	auditlog.Log(ip, actor, "switch agent version: "+params.UUID+" -> "+params.Version, "warn")
+	auditlog.Log(ip, actor, fmt.Sprintf(
+		"Switch agent version: client=%s, version=%s",
+		auditlog.FormatClientUUID(params.UUID), params.Version,
+	), "warn")
 	return map[string]any{"queued": true}, nil
 }

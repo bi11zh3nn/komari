@@ -1,6 +1,7 @@
 package notifier
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"sync"
@@ -10,7 +11,7 @@ import (
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
 	messageevent "github.com/komari-monitor/komari/database/models/messageEvent"
-	"github.com/komari-monitor/komari/database/records"
+	"github.com/komari-monitor/komari/internal/metricstore"
 	"github.com/komari-monitor/komari/internal/scheduler"
 	logger "github.com/komari-monitor/komari/utils/log"
 	"github.com/komari-monitor/komari/utils/messageSender"
@@ -99,7 +100,7 @@ func shouldSkipNotification(task models.LoadNotification) bool {
 
 // getMetricRecordsForClient 获取指定客户端在时间窗口内的单项指标最大值。
 func getMetricRecordsForClient(clientUUID, metricName string, start, end time.Time) ([]models.Record, error) {
-	return records.GetRecordMetricMaxByClientAndTime(clientUUID, metricName, start, end)
+	return metricstore.GetRecordMetricMaxByClientAndTime(context.Background(), clientUUID, metricName, start, end)
 }
 
 // checkMetricThreshold 检查指标是否达到阈值

@@ -2,8 +2,10 @@ package jsonrpc
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/komari-monitor/komari/database"
+	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
@@ -15,8 +17,21 @@ import (
 // 消息发送器与 OIDC 提供者配置 RPC2 方法（admin 命名空间）。
 
 func init() {
-	reg("getOidcProvider", adminGetOidc, "Get OIDC provider config or templates")
-	reg("setOidcProvider", adminSetOidc, "Set OIDC provider config")
+	regMeta("getOidcProvider", adminGetOidc, rpc.MethodMeta{
+		Summary: "Get OIDC provider config or templates",
+		Params: []rpc.ParamMeta{
+			{Name: "provider", Type: "string", Description: "Optional provider name (omit to list all templates)"},
+		},
+		Returns: "OidcProvider | OidcProvider[]",
+	})
+	regMeta("setOidcProvider", adminSetOidc, rpc.MethodMeta{
+		Summary: "Set OIDC provider config",
+		Params: []rpc.ParamMeta{
+			{Name: "name", Type: "string", Required: true, Description: "Provider name"},
+			{Name: "addition", Type: "string", Required: true, Description: "JSON-encoded provider config string"},
+		},
+		Returns: "{ message: string }",
+	})
 }
 
 func adminGetOidc(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -38,7 +53,7 @@ func adminGetOidc(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 	return providers, nil
 }
 
-func adminSetOidc(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+func adminSetOidc(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var oidcConfig models.OidcProvider
 	if err := req.BindParams(&oidcConfig); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid configuration: "+err.Error(), nil)
@@ -58,5 +73,14 @@ func adminSetOidc(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to load OIDC provider: "+err.Error(), nil)
 		}
 	}
+	actor, ip := auditActor(ctx)
+	var fields map[string]any
+	if oidcConfig.Addition != "" {
+		_ = json.Unmarshal([]byte(oidcConfig.Addition), &fields)
+	}
+	auditlog.Log(ip, actor, auditlog.JoinLines(
+		"Update OIDC provider: provider="+oidcConfig.Name,
+		auditlog.FormatMap(fields)...,
+	), "warn")
 	return map[string]any{"message": "OIDC provider set successfully"}, nil
 }

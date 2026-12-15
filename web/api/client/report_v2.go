@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -23,28 +24,54 @@ import (
 	"github.com/komari-monitor/komari/web/filemanager"
 )
 
+var gzipReaderPool sync.Pool
+
+type inboundV2Request struct {
+	JSONRPC string          `json:"jsonrpc"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	ID      any             `json:"id,omitempty"`
+}
+
 func readMaybeCompressedBody(r *http.Request) ([]byte, error) {
 	defer r.Body.Close()
 	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
-		zr, err := gzip.NewReader(r.Body)
-		if err != nil {
+		zr, _ := gzipReaderPool.Get().(*gzip.Reader)
+		if zr == nil {
+			var err error
+			zr, err = gzip.NewReader(r.Body)
+			if err != nil {
+				return nil, err
+			}
+		} else if err := zr.Reset(r.Body); err != nil {
 			return nil, err
 		}
-		defer zr.Close()
-		return io.ReadAll(zr)
+		data, err := io.ReadAll(zr)
+		if closeErr := zr.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+		if err == nil {
+			// Clear reference to r.Body before returning reader to pool.
+			_ = zr.Reset(bytes.NewReader(nil))
+			gzipReaderPool.Put(zr)
+		}
+		return data, err
 	}
 	return io.ReadAll(r.Body)
 }
 
-func bindV2Params[T any](raw any, target *T) error {
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return err
+func bindV2Params[T any](raw json.RawMessage, target *T) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
 	}
-	return json.Unmarshal(b, target)
+	return json.Unmarshal(trimmed, target)
 }
 
-func handleV2RPC(uuid string, req v2.Request, allowWait bool) v2.Response {
+// handleV2RPC dispatches one v2 JSON-RPC request. markPresence mirrors the
+// transport: HTTP POST bodies refresh the POST presence session, while frames
+// arriving over WebSocket must leave presence to the connection lifecycle.
+func handleV2RPC(uuid string, req inboundV2Request, allowWait, markPresence bool) v2.Response {
 	if req.JSONRPC != v2.Version {
 		return v2.Error(req.ID, -32600, "invalid jsonrpc version", nil)
 	}
@@ -54,7 +81,7 @@ func handleV2RPC(uuid string, req v2.Request, allowWait bool) v2.Response {
 		if err := bindV2Params(req.Params, &params); err != nil {
 			return v2.Error(req.ID, -32602, "invalid report params", err.Error())
 		}
-		if err := ingestReport(uuid, params.Report, true); err != nil {
+		if err := ingestReport(uuid, params.Report, markPresence); err != nil {
 			return v2.Error(req.ID, -32000, "failed to save report", err.Error())
 		}
 		return v2.Success(req.ID, gin.H{
@@ -98,7 +125,9 @@ func handleV2RPC(uuid string, req v2.Request, allowWait bool) v2.Response {
 		if err := bindV2Params(req.Params, &params); err != nil {
 			return v2.Error(req.ID, -32602, "invalid pull params", err.Error())
 		}
-		refreshPostPresence(uuid)
+		if markPresence {
+			refreshPostPresence(uuid)
+		}
 		agent_runtime.MarkV2Client(uuid)
 		agent_runtime.SetV2Capabilities(uuid, params.Capabilities)
 		timeout := 0 * time.Second
@@ -138,7 +167,7 @@ func UploadV2RPC(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "invalid compressed body", err.Error()))
 		return
 	}
-	var req v2.Request
+	var req inboundV2Request
 	if err := json.Unmarshal(bytesBody, &req); err != nil {
 		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "parse error", err.Error()))
 		return
@@ -148,7 +177,7 @@ func UploadV2RPC(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, v2.Error(req.ID, -32001, "invalid token", nil))
 		return
 	}
-	resp := handleV2RPC(uuid, req, true)
+	resp := handleV2RPC(uuid, req, true, true)
 	status := http.StatusOK
 	if resp.Error != nil {
 		status = http.StatusBadRequest
@@ -200,12 +229,12 @@ func WebSocketV2RPC(c *gin.Context) {
 			return
 		}
 		message = bytes.TrimSpace(message)
-		var req v2.Request
+		var req inboundV2Request
 		if err := json.Unmarshal(message, &req); err != nil {
 			conn.WriteJSON(v2.Error(nil, -32700, "parse error", err.Error()))
 			continue
 		}
-		resp := handleV2RPC(uuid, req, false)
+		resp := handleV2RPC(uuid, req, false, false)
 		if req.ID != nil {
 			if err := conn.WriteJSON(resp); err != nil {
 				logger.Errorf("client-api", "failed to write v2 rpc response: %v", err)
