@@ -239,12 +239,22 @@ func TestAsyncProcessExitZeroIsNotReportedAsFailure(t *testing.T) {
 	}
 }
 
+type requestErrorLog chan string
+
+func (log requestErrorLog) Write(p []byte) (int, error) {
+	select {
+	case log <- string(p):
+	default:
+	}
+	return len(p), nil
+}
+
 func TestHTTPClientRequestErrorWithoutListenerStillCloses(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	url := server.URL
 	server.Close()
 
-	var output bytes.Buffer
+	output := make(requestErrorLog, 1)
 	runtime, err := New(`
 		function sendMessage(url) {
 			return new Promise((resolve) => {
@@ -252,7 +262,7 @@ func TestHTTPClientRequestErrorWithoutListenerStillCloses(t *testing.T) {
 				request.on("close", () => resolve(true));
 			});
 		}
-	`, Options{NodeJS: true, BaseDir: t.TempDir(), Console: &output, Timeout: 3 * time.Second})
+	`, Options{NodeJS: true, BaseDir: t.TempDir(), Console: output, Timeout: 3 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,9 +270,13 @@ func TestHTTPClientRequestErrorWithoutListenerStillCloses(t *testing.T) {
 	if err := runtime.Call("sendMessage", url); err != nil {
 		t.Fatalf("request close did not fire after connection failure: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
-	if !strings.Contains(output.String(), "setTimeout callback failed") {
-		t.Fatalf("unhandled request error was not surfaced: %s", output.String())
+	select {
+	case message := <-output:
+		if !strings.Contains(message, "setTimeout callback failed") {
+			t.Fatalf("unhandled request error was not surfaced: %s", message)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("unhandled request error was not surfaced")
 	}
 }
 
@@ -652,13 +666,22 @@ func TestChildProcessPermissionAndExecution(t *testing.T) {
 	allowed, err := New(`
 		function verify(command) {
 			const childProcess = require("child_process");
-			const syncOutput = childProcess.execSync(command, { encoding: "utf8" }).trim();
-			return new Promise((resolve) => {
+			return new Promise((resolve, reject) => {
 				const child = childProcess.spawn(command, [], { shell: true, encoding: "utf8" });
 				let output = "";
+				let stdoutEnded = false;
+				let stderrEnded = false;
 				child.stdout.on("data", (chunk) => output += String(chunk));
-				child.on("close", (code) => resolve(code === 0 && syncOutput === "child" && output.trim() === "child"));
-				child.on("error", () => resolve(false));
+				child.stdout.on("end", () => stdoutEnded = true);
+				child.stderr.on("end", () => stderrEnded = true);
+				child.on("close", (code) => {
+					if (code !== 0 || syncOutput !== "child" || output.trim() !== "child" || !stdoutEnded || !stderrEnded)
+						return reject(new Error(JSON.stringify({ code, syncOutput, output, stdoutEnded, stderrEnded })));
+					resolve(true);
+				});
+				child.on("error", reject);
+				// Keep the JS loop busy while the short-lived child writes and exits.
+				const syncOutput = childProcess.execSync(command, { encoding: "utf8" }).trim();
 			});
 		}
 	`, Options{
@@ -673,6 +696,30 @@ func TestChildProcessPermissionAndExecution(t *testing.T) {
 	defer allowed.Close()
 	if err := allowed.Call("verify", command); err != nil {
 		t.Fatalf("child_process execution failed: %v", err)
+	}
+}
+
+func TestChildProcessStdoutCanEndBeforeProcessExit(t *testing.T) {
+	rt, err := New(`
+		function verify(command, env) {
+			return new Promise((resolve, reject) => {
+				const child = require("child_process").spawn(command, ["-test.run=^TestNodeChildProcessHelper$"], {
+					env, encoding: "utf8", timeout: 3000,
+				});
+				let response = "";
+				child.stdout.on("end", () => child.stdin.end("ack"));
+				child.stderr.on("data", chunk => response += String(chunk));
+				child.on("error", reject);
+				child.on("close", code => resolve(code === 0 && response === "ack"));
+			});
+		}
+	`, Options{NodeJS: true, AllowExec: true, BaseDir: t.TempDir(), Console: io.Discard, Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	if err := rt.Call("verify", os.Args[0], childHelperEnvironment("close-stdout")); err != nil {
+		t.Fatalf("stdout EOF did not unblock the stdin reply: %v", err)
 	}
 }
 
@@ -935,6 +982,10 @@ func TestNodeChildProcessHelper(t *testing.T) {
 		os.Exit(0)
 	case "echo":
 		_, _ = io.Copy(os.Stdout, os.Stdin)
+		os.Exit(0)
+	case "close-stdout":
+		_ = os.Stdout.Close()
+		_, _ = io.Copy(os.Stderr, os.Stdin)
 		os.Exit(0)
 	default:
 		os.Exit(2)
